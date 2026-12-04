@@ -1,0 +1,62 @@
+name: browser desktop (noVNC + cloudflared)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Install TightVNC (loopback only, password from secret)
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        shell: pwsh
+        run: |
+          curl.exe -sL -o tvnc.msi https://www.tightvnc.com/download/2.8.85/tightvnc-2.8.85-gpl-setup-64bit.msi
+          $msiArgs = @('/i','tvnc.msi','/quiet','/norestart',
+            'ADDLOCAL=Server',
+            'SET_USEVNCAUTHENTICATION=1','VALUE_OF_USEVNCAUTHENTICATION=1',
+            'SET_PASSWORD=1',"VALUE_OF_PASSWORD=$env:VNC_PASSWORD",
+            'SET_USECONTROLAUTHENTICATION=1','VALUE_OF_USECONTROLAUTHENTICATION=1',
+            'SET_CONTROLPASSWORD=1',"VALUE_OF_CONTROLPASSWORD=$env:VNC_PASSWORD",
+            'SET_LOOPBACKONLY=1','VALUE_OF_LOOPBACKONLY=1',
+            'SET_ALLOWLOOPBACK=1','VALUE_OF_ALLOWLOOPBACK=1',
+            'SET_ACCEPTHTTPCONNECTIONS=1','VALUE_OF_ACCEPTHTTPCONNECTIONS=0')
+          Start-Process msiexec.exe -ArgumentList $msiArgs -Wait
+          Start-Sleep -Seconds 5
+          Get-Service -Name tvnserver -ErrorAction SilentlyContinue | Format-Table Name,Status
+          Start-Service tvnserver -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+          Get-NetTCPConnection -LocalPort 5900 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort
+
+      - name: Start noVNC, tunnel and keep alive (one step so processes stay up)
+        shell: pwsh
+        run: |
+          curl.exe -sL -o novnc.zip https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip
+          Expand-Archive novnc.zip -DestinationPath $PWD
+          Copy-Item noVNC-1.5.0\vnc.html noVNC-1.5.0\index.html
+          python -m pip install --quiet websockify
+          $ws = Start-Process -FilePath python -ArgumentList '-m','websockify','--web',"$PWD\noVNC-1.5.0",'127.0.0.1:6080','127.0.0.1:5900' -PassThru -WindowStyle Hidden -RedirectStandardOutput ws.out.log -RedirectStandardError ws.err.log
+          Start-Sleep -Seconds 5
+          Write-Host "websockify alive: $(-not $ws.HasExited)"
+          Get-NetTCPConnection -LocalPort 6080 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort | Format-Table
+          Get-Content ws.err.log -ErrorAction SilentlyContinue | Select-Object -First 5
+          curl.exe -sL -o cloudflared.exe https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe
+          $cf = Start-Process -FilePath .\cloudflared.exe -ArgumentList 'tunnel','--no-autoupdate','--protocol','http2','--url','http://127.0.0.1:6080' -PassThru -WindowStyle Hidden -RedirectStandardOutput cf.out.log -RedirectStandardError cf.err.log
+          $url = $null; $ready = $false
+          for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
+            Start-Sleep -Seconds 3
+            $t = (Get-Content cf.err.log, cf.out.log -ErrorAction SilentlyContinue) -join "`n"
+            if (-not $url -and $t -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $url = $Matches[0] }
+            if ($t -match 'Registered tunnel connection') { $ready = $true }
+          }
+          Write-Host "cloudflared alive: $(-not $cf.HasExited), registered: $ready"
+          if (-not $url -or -not $ready) { Get-Content cf.err.log -ErrorAction SilentlyContinue | Select-Object -Last 15; Write-Error 'Tunnel not ready'; exit 1 }
+          Write-Host "=== DESKTOP LINK ==="
+          Write-Host "$url/index.html?autoconnect=1&resize=scale"
+          Write-Host "===================="
+          while ($true) {
+            Write-Host "[$(Get-Date)] desktop active, websockify up: $(-not $ws.HasExited), cloudflared up: $(-not $cf.HasExited)"
+            Start-Sleep -Seconds 300
+          }
